@@ -1,0 +1,226 @@
+"""
+ids_ml.py
+Intrusion Detection System (IDS) with Machine Learning
+
+- Uses sklearn.fetch_kddcup99 (KDD Cup 1999) dataset
+- Supervised classifier: RandomForest (binary: normal vs attack)
+- Unsupervised anomaly detector: dense autoencoder (TensorFlow)
+"""
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.datasets import fetch_kddcup99
+from sklearn.model_selection import train_test_split, GridSearchCV
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import (
+    accuracy_score, classification_report, confusion_matrix,
+    roc_auc_score, roc_curve, precision_recall_fscore_support
+)
+import tensorflow as tf
+from tensorflow.keras import layers, models, callbacks
+
+# ---------------------------
+# 1) Load dataset
+# ---------------------------
+def load_kddcup99(subset='SA'):  # default subset argument ignored - we'll fetch full
+    raw = fetch_kddcup99(subset=None, shuffle=True, percent10=False)  # may download ~100+MB
+    X = pd.DataFrame(raw.data)
+    y = pd.Series(raw.target)
+    # decode bytes to string
+    X = X.applymap(lambda v: v.decode() if isinstance(v, bytes) else v)
+    y = y.apply(lambda v: v.decode() if isinstance(v, bytes) else v)
+    X.columns = [f'feat_{i}' for i in range(X.shape[1])]
+    return X, y
+
+# ---------------------------
+# 2) Preprocess
+# ---------------------------
+def preprocess(X):
+    # According to KDD features, columns 1,2,3 are categorical (protocol_type, service, flag)
+    # But since we named generic columns, they are feat_1, feat_2, feat_3 (0-based indexing)
+    categorical_idx = [1, 2, 3]  # feat_1, feat_2, feat_3
+    numeric_idx = [i for i in range(X.shape[1]) if i not in categorical_idx]
+
+    categorical_cols = [f'feat_{i}' for i in categorical_idx]
+    numeric_cols = [f'feat_{i}' for i in numeric_idx]
+
+    # Convert numeric columns to float
+    X[numeric_cols] = X[numeric_cols].astype(float)
+
+    # ColumnTransformer: OneHot for categorical, StandardScaler for numeric
+    preprocessor = ColumnTransformer(
+        transformers=[
+            ('cat', OneHotEncoder(handle_unknown='ignore', sparse=False), categorical_cols),
+            ('num', StandardScaler(), numeric_cols)
+        ],
+        remainder='drop'
+    )
+
+    return preprocessor
+
+# ---------------------------
+# 3) Prepare binary labels: normal vs attack
+# ---------------------------
+def make_binary_labels(y):
+    # in KDD target is 'normal.' for normal. Other labels are attacks.
+    y_bin = y.apply(lambda v: 0 if v == 'normal.' else 1)  # 0 -> normal, 1 -> attack
+    return y_bin
+
+# ---------------------------
+# 4) Train supervised classifier
+# ---------------------------
+def train_random_forest(X_train, y_train):
+    rf = RandomForestClassifier(n_estimators=100, n_jobs=-1, random_state=42)
+    rf.fit(X_train, y_train)
+    return rf
+
+# ---------------------------
+# 5) Evaluate classifier
+# ---------------------------
+def eval_classifier(model, X_test, y_test):
+    preds = model.predict(X_test)
+    probs = model.predict_proba(X_test)[:,1] if hasattr(model, "predict_proba") else None
+
+    acc = accuracy_score(y_test, preds)
+    report = classification_report(y_test, preds, target_names=['normal','attack'])
+    cm = confusion_matrix(y_test, preds)
+
+    print("Accuracy:", acc)
+    print("Classification report:\n", report)
+    print("Confusion matrix:\n", cm)
+
+    if probs is not None:
+        try:
+            auc = roc_auc_score(y_test, probs)
+            print("ROC AUC:", auc)
+        except Exception as e:
+            print("ROC AUC calculation failed:", e)
+
+    return preds, probs
+
+# ---------------------------
+# 6) Autoencoder anomaly detection (train on normal only)
+# ---------------------------
+def build_autoencoder(input_dim, encoding_dim=32):
+    inp = layers.Input(shape=(input_dim,))
+    x = layers.Dense(128, activation='relu')(inp)
+    x = layers.Dense(64, activation='relu')(x)
+    encoded = layers.Dense(encoding_dim, activation='relu')(x)
+
+    x = layers.Dense(64, activation='relu')(encoded)
+    x = layers.Dense(128, activation='relu')(x)
+    decoded = layers.Dense(input_dim, activation='linear')(x)
+
+    model = models.Model(inputs=inp, outputs=decoded)
+    model.compile(optimizer='adam', loss='mse')
+    return model
+
+def train_autoencoder(X_train_norm, X_val, input_dim, epochs=30, batch_size=256):
+    ae = build_autoencoder(input_dim)
+    es = callbacks.EarlyStopping(monitor='val_loss', patience=5, restore_best_weights=True)
+    history = ae.fit(
+        X_train_norm, X_train_norm,
+        epochs=epochs,
+        batch_size=batch_size,
+        shuffle=True,
+        validation_data=(X_val, X_val),
+        callbacks=[es],
+        verbose=1
+    )
+    return ae, history
+
+def detect_anomalies_autoencoder(ae, X_all, threshold=None):
+    recon = ae.predict(X_all)
+    mse = np.mean(np.square(X_all - recon), axis=1)
+    if threshold is None:
+        # set threshold as mean + 3*std of reconstruction error on training normal set.
+        thr = float(np.mean(mse) + 3*np.std(mse))
+    else:
+        thr = threshold
+    preds = (mse > thr).astype(int)
+    return preds, mse, thr
+
+# ---------------------------
+# 7) Runner
+# ---------------------------
+def main():
+    print("Loading KDDCup99 dataset (may take time to download)...")
+    X_raw, y_raw = load_kddcup99()
+    print("Raw shape:", X_raw.shape)
+
+    y_bin = make_binary_labels(y_raw)
+    print("Class balance (binary):\n", y_bin.value_counts(normalize=True))
+
+    preprocessor = preprocess(X_raw)
+
+    # Split before fitting encoder/scaler to prevent leakage
+    X_train_raw, X_test_raw, y_train, y_test = train_test_split(
+        X_raw, y_bin, test_size=0.25, random_state=42, stratify=y_bin
+    )
+
+    # Fit preprocessor on train
+    print("Fitting preprocessor...")
+    preprocessor.fit(X_train_raw)
+    X_train = preprocessor.transform(X_train_raw)
+    X_test = preprocessor.transform(X_test_raw)
+
+    print("Transformed shapes:", X_train.shape, X_test.shape)
+
+    # Supervised training
+    print("\nTraining Random Forest classifier...")
+    rf = train_random_forest(X_train, y_train)
+    print("\nEvaluating Random Forest on test set...")
+    preds_rf, probs_rf = eval_classifier(rf, X_test, y_test)
+
+    # ROC curve plot (if you want to visualize)
+    if probs_rf is not None:
+        fpr, tpr, _ = roc_curve(y_test, probs_rf)
+        plt.figure(figsize=(6,4))
+        plt.plot(fpr, tpr, label='RF ROC')
+        plt.xlabel('FPR')
+        plt.ylabel('TPR')
+        plt.title('ROC curve (Random Forest)')
+        plt.legend()
+        plt.grid(True)
+        plt.show()
+
+    # Unsupervised - train autoencoder on NORMAL samples only
+    print("\nPreparing data for autoencoder (train on normal-only samples)...")
+    # Use training raw split to avoid test leakage
+    X_train_norm_raw = X_train_raw[y_train == 0]
+    X_train_norm = preprocessor.transform(X_train_norm_raw)  # normalized numeric + onehot
+
+    # For validation of AE, use a subset of normal from test or train
+    X_val_norm = X_train_norm[:int(0.1 * len(X_train_norm))]
+
+    input_dim = X_train_norm.shape[1]
+    print("Autoencoder input dim:", input_dim)
+    ae, history = train_autoencoder(X_train_norm, X_val_norm, input_dim, epochs=50)
+
+    # Compute reconstruction errors on test set and detect anomalies
+    preds_ae, mse_ae, thr = detect_anomalies_autoencoder(ae, X_test)
+    print(f"Autoencoder threshold used: {thr:.6f}")
+
+    # Evaluate AE as a binary detector (mse high -> anomaly)
+    print("\nAutoencoder detection performance:")
+    print("Confusion matrix (rows: true 0/1, cols: predicted 0/1):")
+    print(confusion_matrix(y_test, preds_ae))
+    print(classification_report(y_test, preds_ae, target_names=['normal', 'attack']))
+
+    # Show reconstruction error distributions
+    plt.figure(figsize=(8,4))
+    sns.histplot(mse_ae[y_test == 0], label='normal', stat='density', kde=True)
+    sns.histplot(mse_ae[y_test == 1], label='attack', stat='density', kde=True)
+    plt.legend()
+    plt.title('Autoencoder reconstruction error distributions')
+    plt.show()
+
+    print("\nDone. You can save models, tune hyperparameters, or apply the pipeline to new network captures.")
+
+if __name__ == "__main__":
+    main()
